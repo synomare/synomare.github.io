@@ -88,21 +88,23 @@ function callbackPage(token, allowedOrigin) {
   const authorizationMessage = JSON.stringify(
     `authorization:github:success:${JSON.stringify({ token })}`
   );
-  const origin = JSON.stringify(allowedOrigin);
+  const origins = JSON.stringify(
+    String(allowedOrigin || '').split(',').map(value => value.trim()).filter(Boolean)
+  );
   return `<!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><title>Authorizing Notes Admin</title></head>
 <body>
   <p>Authorizing Notes Admin…</p>
   <script>
-    const allowedOrigin = ${origin};
+    const allowedOrigins = ${origins};
     const receiveMessage = (event) => {
-      if (event.origin !== allowedOrigin || event.source !== window.opener) return;
-      window.opener.postMessage(${authorizationMessage}, allowedOrigin);
+      if (!allowedOrigins.includes(event.origin) || event.source !== window.opener) return;
+      window.opener.postMessage(${authorizationMessage}, event.origin);
       window.removeEventListener('message', receiveMessage);
     };
     window.addEventListener('message', receiveMessage);
-    window.opener.postMessage('authorizing:github', allowedOrigin);
+    for (const origin of allowedOrigins) window.opener.postMessage('authorizing:github', origin);
   </script>
 </body>
 </html>`;

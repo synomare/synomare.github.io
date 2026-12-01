@@ -1,6 +1,6 @@
 # Decap CMS OAuth Worker
 
-`https://synomare.github.io/admin/` と GitHub OAuth の間だけを中継する Cloudflare Worker です。
+`https://synomare.com/admin/` と GitHub OAuth の間だけを中継する Cloudflare Worker です。
 
 ## 初回設定
 
@@ -21,6 +21,6 @@
 ## セキュリティ
 
 - OAuth state は有効期限10分の `HttpOnly` cookie と照合します。
-- OAuth token は `https://synomare.github.io` の管理画面にだけ送信します。
+- OAuth token は `https://synomare.com` の管理画面にだけ送信します。
 - OAuth ID と secret は Cloudflare Secrets にのみ保存します。
 - リポジトリは公開のため、OAuth scope は `public_repo` のみに限定します。
