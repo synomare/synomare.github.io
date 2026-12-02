@@ -74,5 +74,5 @@ jobs:
       - name: Verify public deployment SHA and content counts
         env:
           EXPECTED_SHA: ${{ github.sha }}
-          PAGES_URL: https://synomare.github.io/
+          PAGES_URL: https://synomare.com/
         run: node scripts/verify-deployment.mjs

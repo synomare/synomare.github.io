@@ -11,8 +11,8 @@ backend:
     uploadMedia: "assets: upload {{path}}"
     deleteMedia: "assets: delete {{path}}"
 
-site_url: https://synomare.github.io
-display_url: https://synomare.github.io
+site_url: https://synomare.com
+display_url: https://synomare.com
 publish_mode: simple
 
 media_folder: assets/images/notes

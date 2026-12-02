@@ -1,5 +1,5 @@
 const expected = process.env.EXPECTED_SHA;
-const baseUrl = (process.env.PAGES_URL || 'https://synomare.github.io/').replace(/\/?$/, '/');
+const baseUrl = (process.env.PAGES_URL || 'https://synomare.com/').replace(/\/?$/, '/');
 if (!expected) throw new Error('EXPECTED_SHA is required');
 
 let last = '';

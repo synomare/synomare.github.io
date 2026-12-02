@@ -274,7 +274,7 @@ async function prepareImageTokens(tokens, options) {
 }
 function findThumbnail(tokens) { for (const token of tokens) { if (token.type === 'image') return token.href; if (token.tokens) { const image = findThumbnail(token.tokens); if (image) return image; } } return ''; }
 function imageMeta(image) {
-  if (!image) return ''; const absolute = image.startsWith('//') ? `https:${image}` : /^https?:\/\//i.test(image) ? image : `https://synomare.github.io${image.startsWith('/') ? image : `/${image}`}`;
+  if (!image) return ''; const absolute = image.startsWith('//') ? `https:${image}` : /^https?:\/\//i.test(image) ? image : `https://synomare.com${image.startsWith('/') ? image : `/${image}`}`;
   return `<meta property="og:image" content="${escapeHtml(absolute)}">\n  <meta name="twitter:image" content="${escapeHtml(absolute)}">`;
 }
 function relationList(title, items, className) {
