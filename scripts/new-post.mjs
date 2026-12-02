@@ -124,11 +124,14 @@ function validatePost({ slug, data, markdownBody, rawDate, file }) {
   if (!CARD_SIZES.has(cardSizeMode)) throw new Error(`${file}: card_size は auto、s、m、l のいずれかで指定してください。`);
   if (data.summary !== undefined && (typeof data.summary !== 'string' || !data.summary.trim())) throw new Error(`${file}: summary は空にできません。`);
   if (data.card_excerpt !== undefined && (typeof data.card_excerpt !== 'string' || !data.card_excerpt.trim())) throw new Error(`${file}: card_excerpt は空にできません。`);
+  if (data.source_url !== undefined && (typeof data.source_url !== 'string' || !/^https:\/\/[^\s"'<>]+$/.test(data.source_url.trim()))) throw new Error(`${file}: source_url は https:// で始まるURLで指定してください。`);
+  const sourceUrl = typeof data.source_url === 'string' ? data.source_url.trim() : '';
+  const sourceName = !sourceUrl ? '' : (data.source === 'note' || /^https:\/\/note\.com\//.test(sourceUrl) ? 'note' : new URL(sourceUrl).hostname);
   const title = data.title?.trim() || '';
   const summary = data.summary?.trim() || autoExcerpt(markdownBody, 160) || (title || `写真 ${date.replaceAll('-', '.')}`); const detectedTags = autoTags(markdownBody);
   return { postType, photo, title, displayTitle: title || `Photo ${date.replaceAll('-', '.')}`, date, summary,
     tags: explicitTags.length ? explicitTags : (detectedTags.length ? detectedTags : [postType === 'photo' ? '写真' : '未分類']), aliases, relatedNotes, relatedExclude,
-    cardSizeMode, cardExcerpt: data.card_excerpt?.trim() || (postType === 'photo' ? '' : summary), draft: data.draft === true };
+    sourceUrl, sourceName, cardSizeMode, cardExcerpt: data.card_excerpt?.trim() || (postType === 'photo' ? '' : summary), draft: data.draft === true };
 }
 // Keep the newest publication first. New Notes use a JST timestamp slug, so
 // descending slug order gives same-day posts the same order as their creation.
@@ -338,13 +341,18 @@ async function writeData(posts) {
   await fs.writeFile(postsJsPath, `(function(){\n  window.__SYNOMARE_POSTS__ = ${JSON.stringify(data, null, 2)};\n})();\n`, 'utf8');
 }
 async function previousSlugs() { try { return JSON.parse(await fs.readFile(postsJsonPath, 'utf8')).map(post => post.slug).filter(Boolean); } catch (error) { if (error.code === 'ENOENT') return []; throw error; } }
+// 他所が初出の記事（note からの転載など）は初出先を明示する。
+function sourceHtml(post) {
+  if (!post.sourceUrl) return '';
+  return `<p class="entry-source">初出：<a href="${escapeHtml(post.sourceUrl)}" target="_blank" rel="noopener">${escapeHtml(post.sourceName)}</a></p>`;
+}
 async function writeHtml(post) {
   let html = await fs.readFile(templatePath, 'utf8');
   const folio = `${post.postType === 'photo' ? 'P' : 'N'}.${String(post.archiveNumber).padStart(3, '0')} / ${post.postType.toUpperCase()}`;
   const entryHead = post.postType === 'photo'
     ? `<header class="entry-head photo-head"><h1${post.title ? '' : ' class="sr-only"'}>${escapeHtml(post.title || post.displayTitle)}</h1><div class="entry-meta"><time class="entry-date" datetime="${escapeHtml(post.date)}">${escapeHtml(post.date)}</time><span class="entry-folio">${escapeHtml(folio)}</span></div></header>`
-    : `<header class="entry-head"><h1>${escapeHtml(post.title)}</h1><div class="entry-meta"><time class="entry-date" datetime="${escapeHtml(post.date)}">${escapeHtml(post.date)}</time><span class="entry-folio">${escapeHtml(folio)}</span></div></header>`;
-  const replacements = { '{{TITLE}}': escapeHtml(post.displayTitle), '{{BREADCRUMB_TITLE}}': escapeHtml(post.title || 'PHOTO'), '{{DATE}}': escapeHtml(post.date), '{{SUMMARY}}': escapeHtml(post.summary), '{{SLUG}}': escapeHtml(post.slug), '{{POST_TYPE}}': escapeHtml(post.postType), '{{BODY_CLASS}}': post.postType === 'photo' ? 'photo-page' : 'text-page', '{{ENTRY_CLASS}}': post.postType === 'photo' ? 'photo-entry' : 'text-entry', '{{ENTRY_HEAD}}': entryHead, '{{TWITTER_CARD}}': post.image ? 'summary_large_image' : 'summary', '{{IMAGE_META}}': imageMeta(post.image), '{{CONTENT}}': post.contentHtml, '{{RELATIONS}}': post.postType === 'photo' ? '' : relationsHtml(post) };
+    : `<header class="entry-head"><h1>${escapeHtml(post.title)}</h1><div class="entry-meta"><time class="entry-date" datetime="${escapeHtml(post.date)}">${escapeHtml(post.date)}</time><span class="entry-folio">${escapeHtml(folio)}</span></div>${sourceHtml(post)}</header>`;
+  const replacements = { '{{TITLE}}': escapeHtml(post.displayTitle), '{{BREADCRUMB_TITLE}}': escapeHtml(post.title || 'PHOTO'), '{{DATE}}': escapeHtml(post.date), '{{SUMMARY}}': escapeHtml(post.summary), '{{SLUG}}': escapeHtml(post.slug), '{{POST_TYPE}}': escapeHtml(post.postType), '{{BODY_CLASS}}': post.postType === 'photo' ? 'photo-page' : 'text-page', '{{ENTRY_CLASS}}': post.postType === 'photo' ? 'photo-entry' : 'text-entry', '{{ENTRY_HEAD}}': entryHead, '{{TWITTER_CARD}}': post.image ? 'summary_large_image' : 'summary', '{{IMAGE_META}}': imageMeta(post.image), '{{CONTENT}}': post.contentHtml, '{{CANONICAL}}': escapeHtml(post.sourceUrl || `https://synomare.com/notes/${post.slug}.html`), '{{RELATIONS}}': post.postType === 'photo' ? '' : relationsHtml(post) };
   for (const [key, value] of Object.entries(replacements)) html = html.replace(new RegExp(escapeRegExp(key), 'g'), () => value);
   await fs.writeFile(path.join(notesDir, `${post.slug}.html`), html, 'utf8');
 }

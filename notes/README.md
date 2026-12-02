@@ -161,3 +161,17 @@ npm run check
 ## 参考
 - 投稿テンプレートは `notes/post-template.html` にまとまっています。スタイルや構造を変えたいときはテンプレートを編集してから再生成してください。
 - `notes/posts.js` にはタグ配列のほか `year` や `yearMonth` などの派生プロパティが含まれているため、アーカイブやフィルタ機能を実装する際に利用できます。
+
+## note からの自動転載
+
+`https://note.com/synomare` の記事を毎日 JST 5:23 に取り込み、Notes に転載します（`.github/workflows/note-sync.yml`）。GitHub の Actions 画面から **Sync note articles → Run workflow** を押すと、すぐに実行できます。
+
+- 取り込むのは、無料で全文が読める記事だけです。有料・メンバー限定の記事は取り込みません。
+- 本文は `notes/content/<公開日時>.md`、画像は `assets/images/notes/note/<記事キー>/` に保存します。note の画像を直接表示しないので、note 側で消しても転載先には残ります。
+- 転載記事のページには「初出：note」のリンクを出し、検索エンジン向けの canonical は note の元記事に向けます。
+- note で記事を直すと、次の同期で転載記事も上書きされます。サイト側で手を入れた記事は、frontmatter に `sync: false` を書くと以後上書きしません。
+- note で記事を消しても、転載記事は自動では消しません。消すときは `notes/content/` の該当ファイルを削除します。
+- 同期を止めるときは `notes/note-sync.json` の `enabled` を `false` にします。`since` に `YYYY-MM-DD` を書くと、その日以降の記事だけを取り込みます。
+- 手元で試すときは `node scripts/sync-note.mjs --dry-run` を使います（ファイルを書き換えずに、取り込む予定の記事を表示します）。
+
+note の非公式API（`note.com/api`）を1日1回、少ない回数で読んでいます。note 側の仕様が変わると取り込みが失敗することがあり、そのときは Actions の実行結果が失敗になります。
