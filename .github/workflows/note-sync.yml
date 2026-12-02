@@ -1,0 +1,58 @@
+name: Sync note articles
+
+on:
+  schedule:
+    # 毎週月曜 JST 5:23（日曜 UTC 20:23）。note の更新は多くないので週1回で足りる。
+    - cron: '23 20 * * 0'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: note-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Import note articles
+        run: node scripts/sync-note.mjs
+
+      - name: Validate notes
+        run: npm run check:notes
+
+      - name: Commit imported articles
+        id: commit
+        run: |
+          if [ -z "$(git status --porcelain -- notes/content assets/images/notes/note)" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add notes/content assets/images/notes/note
+          git commit -m "Sync note articles"
+          git push origin HEAD:main
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      # GITHUB_TOKEN の push では他のワークフローが起動しないため、公開を明示的に起動する。
+      - name: Deploy site
+        if: steps.commit.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run pages.yml --ref main
