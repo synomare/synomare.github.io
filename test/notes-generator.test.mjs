@@ -767,7 +767,7 @@ test('Notes一覧は内容別サイズと順序を守る空き詰めレイアウ
   assert.doesNotMatch(source, /\.card-media\{[^}]*border:/);
 });
 
-test('転載記事は初出リンクを表示し、canonicalを初出先に向ける', async t => {
+test('転載記事は初出リンクを表示し、canonicalはsynomare.comに置く', async t => {
   const root = await makeSite({
     'from-note.md': `---
 title: 転載
@@ -803,7 +803,7 @@ source_url: javascript:alert(1)
   const result = await runGenerator(root);
   assert.equal(result.code, 0, result.stderr);
   const syndicated = await fs.readFile(path.join(root, 'notes', 'from-note.html'), 'utf8');
-  assert.match(syndicated, /<link rel="canonical" href="https:\/\/note\.com\/synomare\/n\/nabc123def456">/);
+  assert.match(syndicated, /<link rel="canonical" href="https:\/\/synomare\.com\/notes\/from-note\.html">/);
   assert.match(syndicated, /<p class="entry-source">初出：<a href="https:\/\/note\.com\/synomare\/n\/nabc123def456" target="_blank" rel="noopener">note<\/a><\/p>/);
   const own = await fs.readFile(path.join(root, 'notes', 'own-post.html'), 'utf8');
   assert.match(own, /<link rel="canonical" href="https:\/\/synomare\.com\/notes\/own-post\.html">/);

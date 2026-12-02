@@ -168,7 +168,7 @@ npm run check
 
 - 取り込むのは、無料で全文が読める記事だけです。有料・メンバー限定の記事は取り込みません。
 - 本文は `notes/content/<公開日時>.md`、画像は `assets/images/notes/note/<記事キー>/` に保存します。note の画像を直接表示しないので、note 側で消しても転載先には残ります。
-- 転載記事のページには「初出：note」のリンクを出し、検索エンジン向けの canonical は note の元記事に向けます。
+- 転載記事のページには「初出：note」のリンクを出します。検索エンジン向けの canonical は synomare.com の記事に向けます（思考を貯めていく正本はこのブログ、という方針）。
 - note で記事を直すと、次の同期で転載記事も上書きされます。サイト側で手を入れた記事は、frontmatter に `sync: false` を書くと以後上書きしません。
 - note で記事を消しても、転載記事は自動では消しません。消すときは `notes/content/` の該当ファイルを削除します。
 - 同期を止めるときは `notes/note-sync.json` の `enabled` を `false` にします。`since` に `YYYY-MM-DD` を書くと、その日以降の記事だけを取り込みます。
