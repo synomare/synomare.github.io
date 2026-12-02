@@ -2,8 +2,8 @@ name: Sync note articles
 
 on:
   schedule:
-    # 毎日 JST 5:23（UTC 20:23）
-    - cron: '23 20 * * *'
+    # 毎週月曜 JST 5:23（日曜 UTC 20:23）。note の更新は多くないので週1回で足りる。
+    - cron: '23 20 * * 0'
   workflow_dispatch:
 
 permissions:

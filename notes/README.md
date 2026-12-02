@@ -164,7 +164,7 @@ npm run check
 
 ## note からの自動転載
 
-`https://note.com/synomare` の記事を毎日 JST 5:23 に取り込み、Notes に転載します（`.github/workflows/note-sync.yml`）。GitHub の Actions 画面から **Sync note articles → Run workflow** を押すと、すぐに実行できます。
+`https://note.com/synomare` の記事を毎週月曜の JST 5:23 に取り込み、Notes に転載します（`.github/workflows/note-sync.yml`）。GitHub の Actions 画面から **Sync note articles → Run workflow** を押すと、すぐに実行できます。
 
 - 取り込むのは、無料で全文が読める記事だけです。有料・メンバー限定の記事は取り込みません。
 - 本文は `notes/content/<公開日時>.md`、画像は `assets/images/notes/note/<記事キー>/` に保存します。note の画像を直接表示しないので、note 側で消しても転載先には残ります。
