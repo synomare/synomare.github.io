@@ -79,12 +79,16 @@ main {
 .field .ghost {
   position: absolute;
   left: 50%;
-  bottom: 0.14em;
+  /* 0.14em visual offset minus the 0.4em bottom padding below */
+  bottom: -0.26em;
   transform: translateX(-50%);
   z-index: 4;
   margin: 0;
   /* face, size, spacing, hollow stroke and etched edge come from the site's .ghost */
   line-height: 1.15;
+  /* iOS Safari clips url(#etch) output to the border box, cutting the deep "y" tail;
+     the padding keeps the descender inside the box without moving the word */
+  padding-block: 0.1em 0.4em;
 }
 
 .thread-field {
@@ -337,7 +341,7 @@ footer.caption {
   .field .tag-profile { margin-top: 1.4rem; }
   .field .intro .thread-pin { left: 65%; top: 100%; }
   .field .ghost {
-    bottom: 0.22em;
+    bottom: -0.18em;
   }
   .recital-frame {
     padding-left: 0.85rem;
