@@ -168,7 +168,14 @@
       const old = prev[idx];
       // keep spring state across re-measures (fonts.ready / resize) so nothing snaps
       const keep = old && old.el === el
-        ? { toggled: old.toggled, hovered: old.hovered, sx: old.sx, sy: old.sy, vx: old.vx, vy: old.vy, tx: old.tx, ty: old.ty, push: old.push, active: old.active, currentIntensity: old.currentIntensity }
+        ? {
+          toggled: old.toggled, hovered: old.hovered,
+          sx: old.sx, sy: old.sy, vx: old.vx, vy: old.vy,
+          tx: old.tx, ty: old.ty, push: old.push, active: old.active,
+          currentIntensity: old.currentIntensity,
+          lastIx: old.lastIx, lastIy: old.lastIy, lastPx: old.lastPx,
+          lastIz: old.lastIz, lastEntangled: old.lastEntangled, lastLive: old.lastLive
+        }
         : null;
       const pushNow = keep && keep.push ? keep.push : 0;
       return Object.assign({
@@ -185,10 +192,13 @@
         stepX: parseFloat(el.dataset.lensStepX || '0.28'),
         stepY: parseFloat(el.dataset.lensStepY || '0.34'),
         blend: parseFloat(el.dataset.lensBlend || '0.32'),
+        sx: 1, sy: 1, vx: 0, vy: 0, tx: 1, ty: 1, push: 0, pushT: 0,
         active: false,
         toggled: false,
         hovered: false,
-        currentIntensity: 0
+        currentIntensity: 0,
+        lastIx: '', lastIy: '', lastPx: '', lastIz: '',
+        lastEntangled: false, lastLive: false
       }, keep || {});
     });
     metricsDirty = false;
@@ -202,14 +212,13 @@
     for (let i = 0; i < metrics.length; i++) {
       const info = metrics[i];
       if (info.currentIntensity <= 0.06) continue;
-      const sx = parseFloat(info.el.style.getPropertyValue('--ix')) || 1;
-      const sy = parseFloat(info.el.style.getPropertyValue('--iy')) || 1;
+      const sx = info.sx;
+      const sy = info.sy;
       const cx = info.absX + (info.push || 0) - scrollX;
       // glyphs grow from a 78% origin, so their visual centre rises as they scale
       const cy = info.absY - scrollY - 0.28 * info.baseH * (sy - 1);
       const w = Math.max(10, info.baseW * sx);
       const h = Math.max(12, info.baseH * sy);
-      if (cy + h * 0.6 < -60 || cy - h * 0.6 > vh + 60) continue;
       activeList.push({
         id: info.id,
         x: cx,
@@ -224,9 +233,8 @@
         ny: -((cy / vh) * 2 - 1)
       });
     }
-    // v6: every on-screen enlarged glyph gets threads. v5 kept only the first 48 in
-    // document order, so later glyphs went bare. If an extreme sweep ever exceeds the
-    // budget, thin evenly across the whole set instead of cutting off the tail.
+    // v6: every enlarged glyph gets threads; mesh culls off-screen glyphs per frame
+    // using pageY so scrolling never has to wake this loop.
     const MAX = 400;
     let selected = activeList;
     if (activeList.length > MAX) {
@@ -277,6 +285,10 @@
   function stepSpring(info, dt) {
     const tx = info.toggled ? info.tx : 1;
     const ty = info.toggled ? info.ty : 1;
+    // Fast skip when already converged at rest or target
+    if (info.sx === tx && info.sy === ty && info.vx === 0 && info.vy === 0) {
+      return false;
+    }
     const ax = STIFF * (tx - info.sx) - DAMP * info.vx;
     const ay = STIFF * (ty - info.sy) - DAMP * info.vy;
     info.vx += ax * dt; info.vy += ay * dt;
@@ -284,14 +296,21 @@
     // never shrink below rest size (an undershoot reads as a twitch)
     if (info.sx < 1) { info.sx = 1; info.vx = Math.max(0, info.vx); }
     if (info.sy < 1) { info.sy = 1; info.vy = Math.max(0, info.vy); }
+    const moving = Math.abs(tx - info.sx) + Math.abs(ty - info.sy) + Math.abs(info.vx) + Math.abs(info.vy) > 0.002;
+    if (!moving) {
+      info.sx = tx; info.sy = ty; info.vx = 0; info.vy = 0;
+    }
     const span = Math.max(0.001, (info.tx || 2) - 1);
     info.currentIntensity = Math.max(0, Math.min(1.1, (info.sx - 1) / span));
-    return Math.abs(tx - info.sx) + Math.abs(ty - info.sy) + Math.abs(info.vx) + Math.abs(info.vy) > 0.002;
+    return moving;
   }
+
+  let pushDirty = false;
+  let lastEmitDirty = false;
 
   function update(now) {
     raf = null;
-    if (metricsDirty) measure();
+    if (metricsDirty) { measure(); pushDirty = true; lastEmitDirty = true; }
     const t = typeof now === 'number' ? now : performance.now();
     const dt = Math.min(0.034, Math.max(0.004, lastT ? (t - lastT) / 1000 : 0.016));
     lastT = t;
@@ -299,79 +318,116 @@
     pointer.x += (pointer.targetX - pointer.x) * kP;
     pointer.y += (pointer.targetY - pointer.y) * kP;
     pointer.strength += ((pointer.active ? 1 : 0) - pointer.strength) * (1 - Math.exp(-dt * 10));
+    if (!pointer.active && pointer.strength <= 0.002) pointer.strength = 0;
 
     // Hysteresis: toggle on entering r, re-arm only after leaving r * 1.35, so a hand
     // resting at a glyph's edge no longer flickers it on and off.
     const rIn = pointer.type === 'touch' ? 58 : 42;
     const rOut = rIn * 1.35;
+    const rInSq = rIn * rIn;
+    const rOutSq = rOut * rOut;
     const scrollX = window.scrollX || window.pageXOffset;
     const scrollY = window.scrollY || window.pageYOffset;
     let keepAnimating = pointer.active || pointer.strength > 0.002;
+    let anySpringMoved = false;
 
     for (let i = 0; i < metrics.length; i++) {
       const info = metrics[i];
-      const dx = pointer.x - (info.absX + (info.push || 0) - scrollX);
-      const dy = pointer.y - (info.absY - scrollY);
-      const d = Math.sqrt(dx * dx + dy * dy);
-      if (pointer.active && d < rIn) {
-        if (!info.hovered) {
-          info.toggled = !info.toggled;
-          info.hovered = true;
-          if (info.toggled) { const s = targetStretch(info); info.tx = s[0]; info.ty = s[1]; }
+      if (pointer.active) {
+        const dx = pointer.x - (info.absX + (info.push || 0) - scrollX);
+        const dy = pointer.y - (info.absY - scrollY);
+        const dSq = dx * dx + dy * dy;
+        if (dSq < rInSq) {
+          if (!info.hovered) {
+            info.toggled = !info.toggled;
+            info.hovered = true;
+            if (info.toggled) { const s = targetStretch(info); info.tx = s[0]; info.ty = s[1]; }
+          }
+        } else if (dSq > rOutSq) {
+          info.hovered = false;
         }
-      } else if (d > rOut || !pointer.active) {
+      } else if (info.hovered) {
         info.hovered = false;
       }
-      if (info.sx === undefined) { info.sx = 1; info.sy = 1; info.vx = 0; info.vy = 0; }
-      if (stepSpring(info, dt)) keepAnimating = true;
+      if (stepSpring(info, dt)) {
+        keepAnimating = true;
+        anySpringMoved = true;
+      }
     }
+
+    if (anySpringMoved) pushDirty = true;
 
     // Neighbour push: an enlarged glyph gives part of its extra width back to the
     // glyphs beside it on the same line (decaying over three). Overprinting stays,
     // but it no longer collapses into an ink blot.
-    for (let i = 0; i < metrics.length; i++) metrics[i].pushT = 0;
-    for (let i = 0; i < metrics.length; i++) {
-      const a = metrics[i];
-      if (a.sx <= 1.002) continue;
-      const extra = a.baseW * (a.sx - 1) * 0.5 * PUSH;
-      for (let k = 1; k <= 3; k++) {
-        const fall = k === 1 ? 1 : k === 2 ? 0.55 : 0.22;
-        const L = metrics[i - k], R = metrics[i + k];
-        if (L && Math.abs(L.absY - a.absY) < a.baseH * 0.5) L.pushT -= extra * fall;
-        if (R && Math.abs(R.absY - a.absY) < a.baseH * 0.5) R.pushT += extra * fall;
+    if (pushDirty) {
+      for (let i = 0; i < metrics.length; i++) metrics[i].pushT = 0;
+      for (let i = 0; i < metrics.length; i++) {
+        const a = metrics[i];
+        if (a.sx <= 1.002) continue;
+        const extra = a.baseW * (a.sx - 1) * 0.5 * PUSH;
+        for (let k = 1; k <= 3; k++) {
+          const fall = k === 1 ? 1 : k === 2 ? 0.55 : 0.22;
+          const L = metrics[i - k], R = metrics[i + k];
+          if (L && Math.abs(L.absY - a.absY) < a.baseH * 0.5) L.pushT -= extra * fall;
+          if (R && Math.abs(R.absY - a.absY) < a.baseH * 0.5) R.pushT += extra * fall;
+        }
       }
     }
 
     const kPush = 1 - Math.exp(-dt * 14);
+    let anyPushMoving = false;
+    let anyDomChanged = false;
     for (let i = 0; i < metrics.length; i++) {
       const info = metrics[i];
-      info.push = (info.push || 0) + (info.pushT - (info.push || 0)) * kPush;
-      if (Math.abs(info.pushT - info.push) > 0.05) keepAnimating = true;
+      if (pushDirty || Math.abs(info.pushT - info.push) > 0.05) {
+        info.push += (info.pushT - info.push) * kPush;
+        if (Math.abs(info.pushT - info.push) > 0.05) {
+          anyPushMoving = true;
+          keepAnimating = true;
+        } else {
+          info.push = info.pushT;
+        }
+      }
       const grown = info.sx > 1.001 || info.sy > 1.001;
       const pushed = Math.abs(info.push) > 0.05;
       if (!grown && !pushed) {
         if (info.active) {
-          info.el.style.removeProperty('--ix');
-          info.el.style.removeProperty('--iy');
-          info.el.style.removeProperty('--px');
-          info.el.style.removeProperty('--iz');
+          const st = info.el.style;
+          st.removeProperty('--ix');
+          st.removeProperty('--iy');
+          st.removeProperty('--px');
+          st.removeProperty('--iz');
           info.el.classList.remove('is-entangled', 'is-live');
           info.active = false;
           info.push = 0;
+          info.lastIx = ''; info.lastIy = ''; info.lastPx = ''; info.lastIz = '';
+          info.lastEntangled = false; info.lastLive = false;
+          anyDomChanged = true;
         }
         continue;
       }
-      info.el.style.setProperty('--ix', info.sx.toFixed(3));
-      info.el.style.setProperty('--iy', info.sy.toFixed(3));
-      info.el.style.setProperty('--px', info.push.toFixed(2) + 'px');
+      const st = info.el.style;
+      const ixStr = info.sx.toFixed(3);
+      if (ixStr !== info.lastIx) { st.setProperty('--ix', ixStr); info.lastIx = ixStr; anyDomChanged = true; }
+      const iyStr = info.sy.toFixed(3);
+      if (iyStr !== info.lastIy) { st.setProperty('--iy', iyStr); info.lastIy = iyStr; anyDomChanged = true; }
+      const pxStr = info.push.toFixed(2) + 'px';
+      if (pxStr !== info.lastPx) { st.setProperty('--px', pxStr); info.lastPx = pxStr; anyDomChanged = true; }
       // larger glyphs sit above smaller ones, so collisions read as layering
-      info.el.style.setProperty('--iz', String(grown ? 2 + Math.round(info.sy * 4) : 1));
-      info.el.classList.toggle('is-entangled', info.currentIntensity > 0.08);
-      info.el.classList.add('is-live');
+      const izStr = String(grown ? 2 + Math.round(info.sy * 4) : 1);
+      if (izStr !== info.lastIz) { st.setProperty('--iz', izStr); info.lastIz = izStr; anyDomChanged = true; }
+      const ent = info.currentIntensity > 0.08;
+      if (ent !== info.lastEntangled) { info.el.classList.toggle('is-entangled', ent); info.lastEntangled = ent; anyDomChanged = true; }
+      if (!info.lastLive) { info.el.classList.add('is-live'); info.lastLive = true; anyDomChanged = true; }
       info.active = true;
     }
+    pushDirty = anyPushMoving;
 
-    emitActiveGlyphs(scrollX, scrollY);
+    if (anyDomChanged || anySpringMoved || anyPushMoving || lastEmitDirty) {
+      emitActiveGlyphs(scrollX, scrollY);
+      lastEmitDirty = false;
+    }
     if (keepAnimating) schedule();
   }
 
@@ -399,7 +455,7 @@
   copy.addEventListener('pointercancel', endPointer);
   copy.addEventListener('pointerleave', e => { if (e.pointerType === 'mouse') { pointer.active = false; schedule(); } });
   window.addEventListener('scroll', () => {
-    if (!raf && metrics.some(m => m.active)) schedule();
+    if (!raf && pointer.active) schedule();
   }, { passive: true });
   window.addEventListener('resize', scheduleMeasure, { passive: true });
   document.fonts?.ready.then(scheduleMeasure);

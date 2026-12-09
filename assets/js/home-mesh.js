@@ -489,63 +489,322 @@ ${NET_LINES}
     ];
   }
 
-  function sampleCatmullRom(pts, u) {
-    const n = pts.length - 1;
-    if (n <= 0) return pts[0] || [0, 0];
-    const scaled = Math.max(0, Math.min(n - 1e-4, u * n));
-    const idx = Math.floor(scaled);
-    const f = scaled - idx;
-    const p0 = pts[Math.max(0, idx - 1)];
-    const p1 = pts[idx];
-    const p2 = pts[Math.min(n, idx + 1)];
-    const p3 = pts[Math.min(n, idx + 2)];
-    const f2 = f * f;
-    const f3 = f2 * f;
-    const x = 0.5 * ((2 * p1[0]) + (-p0[0] + p2[0]) * f + (2 * p0[0] - 5 * p1[0] + 4 * p2[0] - p3[0]) * f2 + (-p0[0] + 3 * p1[0] - 3 * p2[0] + p3[0]) * f3);
-    const y = 0.5 * ((2 * p1[1]) + (-p0[1] + p2[1]) * f + (2 * p0[1] - 5 * p1[1] + 4 * p2[1] - p3[1]) * f2 + (-p0[1] + 3 * p1[1] - 3 * p2[1] + p3[1]) * f3);
-    return [x, y];
+  // Pre-allocated scratch buffers for zero-GC ribbon tessellation
+  const _MAX_RIB = 32;
+  const _rU = new Float32Array(_MAX_RIB);
+  const _rPx = new Float32Array(_MAX_RIB);
+  const _rPy = new Float32Array(_MAX_RIB);
+  const _rLx = new Float32Array(_MAX_RIB);
+  const _rLy = new Float32Array(_MAX_RIB);
+  const _rRx = new Float32Array(_MAX_RIB);
+  const _rRy = new Float32Array(_MAX_RIB);
+
+  // Normalized RGB palettes matching Canvas2D thread colors exactly
+  const _PALETTES_RGB = [
+    [182 / 255, 24 / 255, 21 / 255],  // 0: root
+    [196 / 255, 31 / 255, 31 / 255],  // 1: bridge ply1 / field
+    [138 / 255, 16 / 255, 16 / 255],  // 2: bridge ply2 / band2
+    [204 / 255, 30 / 255, 24 / 255],  // 3: band1
+  ];
+
+  // Lightweight WebGL2 ribbon batcher for #meshForeCanvas: renders the exact same
+  // tapered Catmull-Rom ribbons and destination-out crossing halos directly as GPU
+  // triangle strips (6 draw calls/frame instead of Canvas2D CPU polygon tessellation).
+  const FORE_VS = `#version 300 es
+  layout(location = 0) in vec2 aPos;
+  layout(location = 1) in vec4 aCol;
+  uniform vec2 uRes;
+  out vec4 vCol;
+  void main() {
+    vec2 ndc = (aPos / uRes) * vec2(2.0, -2.0) + vec2(-1.0, 1.0);
+    gl_Position = vec4(ndc, 0.0, 1.0);
+    vCol = aCol;
+  }`;
+
+  const FORE_FS = `#version 300 es
+  precision mediump float;
+  in vec4 vCol;
+  out vec4 outColor;
+  void main() {
+    outColor = vec4(vCol.rgb * vCol.a, vCol.a);
+  }`;
+
+  class ForeGLRenderer {
+    constructor(canvas) {
+      this.canvas = canvas;
+      const gl = canvas.getContext('webgl2', {
+        alpha: true,
+        antialias: true,
+        premultipliedAlpha: true,
+        powerPreference: 'high-performance'
+      });
+      if (!gl) { this.ok = false; return; }
+      const prog = createProgram(gl, FORE_VS, FORE_FS);
+      if (!prog) { this.ok = false; return; }
+      this.gl = gl;
+      this.prog = prog;
+      this.uRes = gl.getUniformLocation(prog, 'uRes');
+      this.vao = gl.createVertexArray();
+      this.vbo = gl.createBuffer();
+      this.capVerts = 65536;
+      this.buf = new ArrayBuffer(this.capVerts * 12);
+      this.f32 = new Float32Array(this.buf);
+      this.u32 = new Uint32Array(this.buf);
+      this.count = 0;
+      this.passStart = 0;
+      this.passes = [];
+
+      gl.bindVertexArray(this.vao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
+      gl.bufferData(gl.ARRAY_BUFFER, this.buf.byteLength, gl.STREAM_DRAW);
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 12, 0);
+      gl.enableVertexAttribArray(1);
+      gl.vertexAttribPointer(1, 4, gl.UNSIGNED_BYTE, true, 12, 8);
+      gl.bindVertexArray(null);
+      gl.enable(gl.BLEND);
+      this.ok = true;
+    }
+
+    ensure(extraVerts) {
+      if (this.count + extraVerts <= this.capVerts) return;
+      while (this.capVerts < this.count + extraVerts) this.capVerts *= 2;
+      const nextBuf = new ArrayBuffer(this.capVerts * 12);
+      const nextF32 = new Float32Array(nextBuf);
+      nextF32.set(this.f32.subarray(0, this.count * 3));
+      this.buf = nextBuf;
+      this.f32 = nextF32;
+      this.u32 = new Uint32Array(nextBuf);
+      const gl = this.gl;
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
+      gl.bufferData(gl.ARRAY_BUFFER, this.buf.byteLength, gl.STREAM_DRAW);
+    }
+
+    begin(cssW, cssH, dpr) {
+      const gl = this.gl;
+      const rw = Math.round(cssW * dpr), rh = Math.round(cssH * dpr);
+      if (this.canvas.width !== rw || this.canvas.height !== rh) {
+        this.canvas.width = rw;
+        this.canvas.height = rh;
+      }
+      this.cssW = cssW;
+      this.cssH = cssH;
+      gl.viewport(0, 0, rw, rh);
+      gl.clearColor(0, 0, 0, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      this.count = 0;
+      this.passStart = 0;
+      this.passes.length = 0;
+    }
+
+    pushRibbon(pts, u0, u1, progress, wStart, wMid, wEnd, extra, r, g, b, a, segCap) {
+      if (progress < 0.02 || a < 0.01 || u1 - u0 < 0.004) return;
+      const nPts = pts.length - 1;
+      if (nPts <= 0) return;
+      const span = Math.max(0.001, u1 - u0);
+      const cap = segCap || 18;
+      const n = Math.min(_MAX_RIB - 1, Math.min(cap, Math.max(3, Math.ceil(cap * span))));
+      const invN = 1 / n;
+      for (let i = 0; i <= n; i++) {
+        const u = u0 + span * (i * invN);
+        _rU[i] = u;
+        const scaled = u <= 0 ? 0 : (u >= 1 ? nPts - 1e-4 : u * nPts);
+        const idx = scaled | 0;
+        const f = scaled - idx;
+        const p0 = pts[idx > 0 ? idx - 1 : 0];
+        const p1 = pts[idx];
+        const p2 = pts[idx < nPts ? idx + 1 : nPts];
+        const p3 = pts[idx + 2 <= nPts ? idx + 2 : nPts];
+        const f2 = f * f;
+        const f3 = f2 * f;
+        _rPx[i] = 0.5 * ((2 * p1[0]) + (-p0[0] + p2[0]) * f + (2 * p0[0] - 5 * p1[0] + 4 * p2[0] - p3[0]) * f2 + (-p0[0] + 3 * p1[0] - 3 * p2[0] + p3[0]) * f3);
+        _rPy[i] = 0.5 * ((2 * p1[1]) + (-p0[1] + p2[1]) * f + (2 * p0[1] - 5 * p1[1] + 4 * p2[1] - p3[1]) * f2 + (-p0[1] + 3 * p1[1] - 3 * p2[1] + p3[1]) * f3);
+      }
+      const tailDenom = Math.max(0.06, 0.16 * progress);
+      for (let i = 0; i <= n; i++) {
+        const ia = i > 0 ? i - 1 : 0;
+        const ib = i < n ? i + 1 : n;
+        let tx = _rPx[ib] - _rPx[ia];
+        let ty = _rPy[ib] - _rPy[ia];
+        const tl = Math.hypot(tx, ty) || 1;
+        tx /= tl; ty /= tl;
+        const u = _rU[i];
+        const head = u < 0.08 ? u * 12.5 : 1;
+        const tail = (progress - u) / tailDenom;
+        const taper = head < tail ? head : (tail < 1 ? tail : 1);
+        const w = (taper > 0 ? widthAt(u, wStart, wMid, wEnd) * taper : 0) * 0.5 + extra;
+        _rLx[i] = _rPx[i] - ty * w;
+        _rLy[i] = _rPy[i] + tx * w;
+        _rRx[i] = _rPx[i] + ty * w;
+        _rRy[i] = _rPy[i] - tx * w;
+      }
+      const stitch = this.count > this.passStart ? 2 : 0;
+      const verts = stitch + (n + 1) * 2;
+      this.ensure(verts);
+      const f32 = this.f32;
+      const u32 = this.u32;
+      const r8 = (r * 255 + 0.5) | 0;
+      const g8 = (g * 255 + 0.5) | 0;
+      const b8 = (b * 255 + 0.5) | 0;
+      const a8 = Math.min(255, Math.max(0, (a * 255 + 0.5) | 0));
+      const col32 = ((a8 << 24) | (b8 << 16) | (g8 << 8) | r8) >>> 0;
+      let o = this.count * 3;
+      if (stitch) {
+        f32[o] = f32[o - 3]; f32[o + 1] = f32[o - 2]; u32[o + 2] = u32[o - 1]; o += 3;
+        f32[o] = _rLx[0]; f32[o + 1] = _rLy[0]; u32[o + 2] = col32; o += 3;
+      }
+      for (let i = 0; i <= n; i++) {
+        f32[o] = _rLx[i]; f32[o + 1] = _rLy[i]; u32[o + 2] = col32; o += 3;
+        f32[o] = _rRx[i]; f32[o + 1] = _rRy[i]; u32[o + 2] = col32; o += 3;
+      }
+      this.count += verts;
+    }
+
+    pushCircle(cx, cy, rad, r, g, b, a) {
+      const segs = 10;
+      const stitch = this.count > this.passStart ? 2 : 0;
+      const verts = stitch + (segs + 1) * 2;
+      this.ensure(verts);
+      const f32 = this.f32;
+      const u32 = this.u32;
+      const r8 = (r * 255 + 0.5) | 0;
+      const g8 = (g * 255 + 0.5) | 0;
+      const b8 = (b * 255 + 0.5) | 0;
+      const a8 = Math.min(255, Math.max(0, (a * 255 + 0.5) | 0));
+      const col32 = ((a8 << 24) | (b8 << 16) | (g8 << 8) | r8) >>> 0;
+      let o = this.count * 3;
+      if (stitch) {
+        f32[o] = f32[o - 3]; f32[o + 1] = f32[o - 2]; u32[o + 2] = u32[o - 1]; o += 3;
+        f32[o] = cx; f32[o + 1] = cy; u32[o + 2] = col32; o += 3;
+      }
+      for (let i = 0; i <= segs; i++) {
+        const ang = (i / segs) * Math.PI * 2;
+        f32[o] = cx; f32[o + 1] = cy; u32[o + 2] = col32; o += 3;
+        f32[o] = cx + Math.cos(ang) * rad; f32[o + 1] = cy + Math.sin(ang) * rad; u32[o + 2] = col32; o += 3;
+      }
+      this.count += verts;
+    }
+
+    flush(destOut) {
+      const n = this.count - this.passStart;
+      if (n === 0) return;
+      this.passes.push({ start: this.passStart, count: n, destOut: !!destOut });
+      this.passStart = this.count;
+    }
+
+    commit() {
+      if (this.count === 0 || this.passes.length === 0) return;
+      const gl = this.gl;
+      gl.useProgram(this.prog);
+      gl.uniform2f(this.uRes, this.cssW, this.cssH);
+      gl.bindVertexArray(this.vao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
+      // Single upload for all passes (orphans buffer to avoid D3D11/ANGLE stalls)
+      gl.bufferData(gl.ARRAY_BUFFER, this.count * 12, gl.STREAM_DRAW);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.f32.subarray(0, this.count * 3));
+      let lastDestOut = null;
+      for (let i = 0; i < this.passes.length; i++) {
+        const p = this.passes[i];
+        if (p.destOut !== lastDestOut) {
+          if (p.destOut) gl.blendFunc(gl.ZERO, gl.ONE_MINUS_SRC_ALPHA);
+          else gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+          lastDestOut = p.destOut;
+        }
+        gl.drawArrays(gl.TRIANGLE_STRIP, p.start, p.count);
+      }
+    }
+  }
+
+  // Pre-computed CSS color table (4 thread palettes x 10 alpha steps) for zero-alloc batched fills
+  const _PALETTES = ['182, 24, 21', '196, 31, 31', '138, 16, 16', '204, 30, 24'];
+  const _ALPHA_BINS = 10;
+  const _COLOR_TABLE = [];
+  for (let c = 0; c < _PALETTES.length; c++) {
+    for (let b = 0; b < _ALPHA_BINS; b++) {
+      _COLOR_TABLE.push(`rgba(${_PALETTES[c]}, ${((b + 1) / _ALPHA_BINS).toFixed(2)})`);
+    }
+  }
+
+  function createBucketPool() {
+    const pool = new Array(_PALETTES.length * _ALPHA_BINS);
+    for (let i = 0; i < pool.length; i++) pool[i] = [];
+    return pool;
+  }
+
+  function pushBucket(pool, colorIdx, alpha, pts, from, to, p, wStart, wMid, wEnd) {
+    if (p < 0.02 || alpha < 0.01 || to - from < 0.004) return;
+    let bin = Math.round(alpha * _ALPHA_BINS) - 1;
+    if (bin < 0) bin = 0;
+    else if (bin >= _ALPHA_BINS) bin = _ALPHA_BINS - 1;
+    pool[colorIdx * _ALPHA_BINS + bin].push(pts, from, to, p, wStart, wMid, wEnd);
+  }
+
+  function flushBuckets(ctx, pool, maxSegs) {
+    for (let idx = 0; idx < pool.length; idx++) {
+      const list = pool[idx];
+      const len = list.length;
+      if (len === 0) continue;
+      ctx.fillStyle = _COLOR_TABLE[idx];
+      ctx.beginPath();
+      for (let i = 0; i < len; i += 7) {
+        appendRibbonPath(ctx, list[i], list[i + 1], list[i + 2], list[i + 3], list[i + 4], list[i + 5], list[i + 6], 0.18, maxSegs);
+      }
+      ctx.fill();
+      list.length = 0;
+    }
   }
 
   // v6 ribbon: the strand is one filled, tapered polygon instead of 18 separately
   // stroked segments (whose overlapping round caps beaded at every joint).
-  // opts: { from, to } sub-range of the strand (0..1), { halo } px of clearance cut
-  // out of strands drawn earlier — a crossing drawn with a halo reads as passing
-  // OVER the other thread. The cut is 'destination-out' on this canvas only, so the
-  // text underneath is never touched.
   function widthAt(u, wStart, wMid, wEnd) {
     return u < 0.5 ? wStart + (wMid - wStart) * (u * 2) : wMid + (wEnd - wMid) * ((u - 0.5) * 2);
   }
 
-  function ribbonPolygon(pts, u0, u1, progress, wStart, wMid, wEnd, extra) {
+  function appendRibbonPath(ctx, pts, u0, u1, progress, wStart, wMid, wEnd, extra, segCap) {
+    const nPts = pts.length - 1;
+    if (nPts <= 0) return false;
     const span = Math.max(0.001, u1 - u0);
-    const n = Math.max(3, Math.ceil(24 * span));
-    const C = [];
-    for (let i = 0; i <= n; i++) C.push(u0 + span * (i / n));
-    const P = C.map(u => sampleCatmullRom(pts, u));
-    const L = [], R = [];
+    const cap = segCap || 18;
+    const n = Math.min(_MAX_RIB - 1, Math.min(cap, Math.max(3, Math.ceil(cap * span))));
+    const invN = 1 / n;
     for (let i = 0; i <= n; i++) {
-      const a = P[Math.max(0, i - 1)], b = P[Math.min(n, i + 1)];
-      let tx = b[0] - a[0], ty = b[1] - a[1];
-      const tl = Math.hypot(tx, ty) || 1; tx /= tl; ty /= tl;
-      const u = C[i];
-      // taper toward both tips of the whole strand and toward the growing tip
-      const head = Math.min(1, u / 0.08);
-      const tail = Math.min(1, (progress - u) / Math.max(0.06, 0.16 * progress));
-      const w = Math.max(0, widthAt(u, wStart, wMid, wEnd) * Math.min(head, tail)) * 0.5 + extra;
-      L.push([P[i][0] - ty * w, P[i][1] + tx * w]);
-      R.push([P[i][0] + ty * w, P[i][1] - tx * w]);
+      const u = u0 + span * (i * invN);
+      _rU[i] = u;
+      const scaled = u <= 0 ? 0 : (u >= 1 ? nPts - 1e-4 : u * nPts);
+      const idx = scaled | 0;
+      const f = scaled - idx;
+      const p0 = pts[idx > 0 ? idx - 1 : 0];
+      const p1 = pts[idx];
+      const p2 = pts[idx < nPts ? idx + 1 : nPts];
+      const p3 = pts[idx + 2 <= nPts ? idx + 2 : nPts];
+      const f2 = f * f;
+      const f3 = f2 * f;
+      _rPx[i] = 0.5 * ((2 * p1[0]) + (-p0[0] + p2[0]) * f + (2 * p0[0] - 5 * p1[0] + 4 * p2[0] - p3[0]) * f2 + (-p0[0] + 3 * p1[0] - 3 * p2[0] + p3[0]) * f3);
+      _rPy[i] = 0.5 * ((2 * p1[1]) + (-p0[1] + p2[1]) * f + (2 * p0[1] - 5 * p1[1] + 4 * p2[1] - p3[1]) * f2 + (-p0[1] + 3 * p1[1] - 3 * p2[1] + p3[1]) * f3);
     }
-    return { L, R };
-  }
-
-  function fillRibbon(ctx, poly) {
-    const { L, R } = poly;
-    ctx.beginPath();
-    ctx.moveTo(L[0][0], L[0][1]);
-    for (let i = 1; i < L.length; i++) ctx.lineTo(L[i][0], L[i][1]);
-    for (let i = R.length - 1; i >= 0; i--) ctx.lineTo(R[i][0], R[i][1]);
+    const tailDenom = Math.max(0.06, 0.16 * progress);
+    for (let i = 0; i <= n; i++) {
+      const ia = i > 0 ? i - 1 : 0;
+      const ib = i < n ? i + 1 : n;
+      let tx = _rPx[ib] - _rPx[ia];
+      let ty = _rPy[ib] - _rPy[ia];
+      const tl = Math.hypot(tx, ty) || 1;
+      tx /= tl; ty /= tl;
+      const u = _rU[i];
+      const head = u < 0.08 ? u * 12.5 : 1;
+      const tail = (progress - u) / tailDenom;
+      const taper = head < tail ? head : (tail < 1 ? tail : 1);
+      const w = (taper > 0 ? widthAt(u, wStart, wMid, wEnd) * taper : 0) * 0.5 + extra;
+      _rLx[i] = _rPx[i] - ty * w;
+      _rLy[i] = _rPy[i] + tx * w;
+      _rRx[i] = _rPx[i] + ty * w;
+      _rRy[i] = _rPy[i] - tx * w;
+    }
+    ctx.moveTo(_rLx[0], _rLy[0]);
+    for (let i = 1; i <= n; i++) ctx.lineTo(_rLx[i], _rLy[i]);
+    for (let i = n; i >= 0; i--) ctx.lineTo(_rRx[i], _rRy[i]);
     ctx.closePath();
-    ctx.fill();
+    return true;
   }
 
   function drawRibbon(ctx, pts, progress, wStart, wMid, wEnd, rgb, alpha, opts) {
@@ -555,14 +814,17 @@ ${NET_LINES}
     const to = Math.min(p, opts && typeof opts.to === 'number' ? opts.to : 1);
     if (to - from < 0.004) return;
     if (opts && opts.halo) {
-      ctx.save();
       ctx.globalCompositeOperation = 'destination-out';
       ctx.fillStyle = 'rgba(0,0,0,0.92)';
-      fillRibbon(ctx, ribbonPolygon(pts, Math.max(0, from + 0.01), Math.min(to, p) - 0.01, p, wStart, wMid, wEnd, opts.halo));
-      ctx.restore();
+      ctx.beginPath();
+      appendRibbonPath(ctx, pts, Math.max(0, from + 0.01), Math.min(to, p) - 0.01, p, wStart, wMid, wEnd, opts.halo);
+      ctx.fill();
+      ctx.globalCompositeOperation = 'source-over';
     }
     ctx.fillStyle = `rgba(${rgb}, ${alpha.toFixed(3)})`;
-    fillRibbon(ctx, ribbonPolygon(pts, from, to, p, wStart, wMid, wEnd, 0.18));
+    ctx.beginPath();
+    appendRibbonPath(ctx, pts, from, to, p, wStart, wMid, wEnd, 0.18);
+    ctx.fill();
   }
 
   // kept for the field filaments: same call shape as v5
@@ -591,7 +853,13 @@ ${NET_LINES}
     constructor(canvas, foreCanvas) {
       this.canvas = canvas;
       this.foreCanvas = foreCanvas || null;
-      this.foreCtx = this.foreCanvas ? this.foreCanvas.getContext('2d') : null;
+      this.foreGL = null;
+      this.foreCtx = null;
+      if (this.foreCanvas) {
+        const fgl = new ForeGLRenderer(this.foreCanvas);
+        if (fgl.ok) this.foreGL = fgl;
+        else this.foreCtx = this.foreCanvas.getContext('2d');
+      }
       this.usingWebGL2 = false;
       this.fallback = null;
       this.raf = null;
@@ -739,7 +1007,17 @@ ${NET_LINES}
     initFallback() {
       if (window.RedMeshField) {
         this.fallback = new window.RedMeshField(this.canvas, { palette: 'paper', mode: 'field' });
+        return;
       }
+      const s = document.createElement('script');
+      s.src = 'assets/js/red-mesh.js';
+      s.async = true;
+      s.onload = () => {
+        if (!this.usingWebGL2 && window.RedMeshField && !this.fallback) {
+          this.fallback = new window.RedMeshField(this.canvas, { palette: 'paper', mode: 'field' });
+        }
+      };
+      document.head.appendChild(s);
     }
 
     bindEvents() {
@@ -760,6 +1038,17 @@ ${NET_LINES}
         this.initGL();
         this.resize();
       });
+      if (this.foreCanvas && this.foreGL) {
+        this.foreCanvas.addEventListener('webglcontextlost', e => {
+          e.preventDefault();
+          this.foreGL = null;
+        });
+        this.foreCanvas.addEventListener('webglcontextrestored', () => {
+          const fgl = new ForeGLRenderer(this.foreCanvas);
+          if (fgl.ok) this.foreGL = fgl;
+          this.frameDirty = true;
+        });
+      }
     }
 
     resize() {
@@ -795,9 +1084,15 @@ ${NET_LINES}
         const gh = Math.max(1, Math.round(rh * 0.5 * (this.renderScale || 1)));
         if (gw !== this.geoW || gh !== this.geoH) {
           const gl = this.gl;
-          for (const tex of this.geoTex) {
+          for (let ti = 0; ti < this.geoTex.length; ti++) {
+            const tex = this.geoTex[ti];
             gl.bindTexture(gl.TEXTURE_2D, tex);
-            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, gw, gh, 0, gl.RGBA, gl.FLOAT, null);
+            // oG2 only stores scalar tear in [0, 1], so R8 saves 31% MRT bandwidth with identical precision
+            if (ti === 2) {
+              gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, gw, gh, 0, gl.RED, gl.UNSIGNED_BYTE, null);
+            } else {
+              gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, gw, gh, 0, gl.RGBA, gl.FLOAT, null);
+            }
             gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
             gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
             gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
@@ -867,6 +1162,7 @@ ${NET_LINES}
 
     setActiveGlyphs(glyphs, ptrState) {
       this.frameDirty = true;
+      this.topologyDirty = true;
       this.activeGlyphs = Array.isArray(glyphs) ? glyphs : [];
       const sy = window.scrollY || 0;
       for (const g of this.activeGlyphs) if (typeof g.pageY !== 'number') g.pageY = g.y + sy;
@@ -1128,16 +1424,21 @@ ${NET_LINES}
     }
 
     renderForeground(t) {
+      const fgl = this.foreGL;
       const ctx = this.foreCtx;
-      if (!ctx) return;
-      ctx.clearRect(0, 0, this.w, this.h);
+      if (!fgl && !ctx) return;
+
+      if (fgl) {
+        fgl.begin(this.w, this.h, this.dpr);
+      } else {
+        ctx.clearRect(0, 0, this.w, this.h);
+        ctx.save();
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+      }
 
       const spineX = this.spineX !== null ? this.spineX : this.w * 0.08;
       const glyphs = this.activeGlyphs;
-
-      ctx.save();
-      ctx.lineCap = 'round';
-      ctx.lineJoin = 'round';
 
       // 1. Sinuous organic branching filaments in .field linking card pins -> collage core
       const target = this.fieldAnchors[0] || { px: this.w * 0.62, py: this.h * 0.28 };
@@ -1162,14 +1463,24 @@ ${NET_LINES}
               [a.px + dx * 0.68 - nx * sway * 0.55, a.py + dy * 0.68 - ny * sway * 0.55 + Math.abs(sway) * 0.2],
               [target.px + Math.sin(i + k) * 14, target.py + Math.cos(i + k) * 14]
             ];
-            drawTaperedOrganicSpline(ctx, pts, 1.0, a.active ? 1.1 : 0.72, a.active ? 0.85 : 0.55, 0.24, '196, 31, 31', alpha);
+            if (fgl) {
+              const rgb = _PALETTES_RGB[1];
+              fgl.pushRibbon(pts, 0, 1, 1.0, a.active ? 1.1 : 0.72, a.active ? 0.85 : 0.55, 0.24, 0.18, rgb[0], rgb[1], rgb[2], alpha, 18);
+            } else {
+              drawTaperedOrganicSpline(ctx, pts, 1.0, a.active ? 1.1 : 0.72, a.active ? 0.85 : 0.55, 0.24, '196, 31, 31', alpha);
+            }
           }
 
           if (a.active) {
-            ctx.fillStyle = 'rgba(196, 31, 31, 0.92)';
-            ctx.beginPath();
-            ctx.arc(a.px, a.py, 2.3, 0, Math.PI * 2);
-            ctx.fill();
+            if (fgl) {
+              const rgb = _PALETTES_RGB[1];
+              fgl.pushCircle(a.px, a.py, 2.3, rgb[0], rgb[1], rgb[2], 0.92);
+            } else {
+              ctx.fillStyle = 'rgba(196, 31, 31, 0.92)';
+              ctx.beginPath();
+              ctx.arc(a.px, a.py, 2.3, 0, Math.PI * 2);
+              ctx.fill();
+            }
           }
         }
       }
@@ -1179,65 +1490,88 @@ ${NET_LINES}
       //    glyph is lassoed by one loop (plus a crossing half-loop once it is fully
       //    grown), and neighbours are tied by a two-ply twist whose crossings
       //    alternate over / under. Keys stay on stable glyph ids, so nothing pops.
-      const desiredKeys = new Set();
       const wrapR = g => [g.w * 0.5 + 3, Math.max(6, g.h * 0.30)];
+      const dtF = this.dtS || 0.016;
+      const kFadeIn = 1 - Math.exp(-dtF * 4.0);
+      const kFadeOut = 1 - Math.exp(-dtF * 4.7);
 
-      if (glyphs.length > 0) {
-        let leftmost = glyphs[0];
-        for (let i = 1; i < glyphs.length; i++) if (glyphs[i].x < leftmost.x) leftmost = glyphs[i];
+      if (this.topologyDirty || !this.desiredKeys) {
+        const desiredKeys = new Set();
+        if (glyphs.length > 0) {
+          let leftmost = glyphs[0];
+          for (let i = 1; i < glyphs.length; i++) if (glyphs[i].x < leftmost.x) leftmost = glyphs[i];
 
-        for (let i = 0; i < glyphs.length; i++) {
-          const g = glyphs[i];
-          if (g === leftmost || g.id % 5 === 0) {
-            const rKey = `r-${g.id}`;
-            desiredKeys.add(rKey);
-            const entry = this.linkFade.get(rKey) || { kind: 'root', fade: 0 };
-            entry.g = g;
-            entry.fade += (1 - entry.fade) * 0.065;
-            this.linkFade.set(rKey, entry);
+          for (let i = 0; i < glyphs.length; i++) {
+            const g = glyphs[i];
+            if (g === leftmost || g.id % 5 === 0) {
+              const rKey = `r-${g.id}`;
+              desiredKeys.add(rKey);
+              let entry = this.linkFade.get(rKey);
+              if (!entry) { entry = { kind: 'root', fade: 0 }; this.linkFade.set(rKey, entry); }
+              entry.g = g;
+            }
+          }
+
+          // two nearest neighbours per glyph using squared distances (cached until activeGlyphs changes)
+          const MAX_D2 = 340 * 340;
+          const MIN_D2 = 10 * 10;
+          const SEC_D2 = 170 * 170;
+          for (let i = 0; i < glyphs.length; i++) {
+            const g1 = glyphs[i];
+            let n1 = null, d1 = MAX_D2, n2 = null, d2 = MAX_D2;
+            const g1x = g1.x, g1y = g1.y;
+            for (let j = 0; j < glyphs.length; j++) {
+              if (i === j) continue;
+              const g2 = glyphs[j];
+              const ddx = g2.x - g1x;
+              if (ddx > 340 || ddx < -340) continue;
+              const ddy = g2.y - g1y;
+              if (ddy > 340 || ddy < -340) continue;
+              const dist2 = ddx * ddx + ddy * ddy;
+              if (dist2 < MIN_D2 || dist2 > MAX_D2) continue;
+              if (dist2 < d1) { n2 = n1; d2 = d1; n1 = g2; d1 = dist2; }
+              else if (dist2 < d2) { n2 = g2; d2 = dist2; }
+            }
+            const pickCount = n2 && d2 < SEC_D2 ? 2 : (n1 ? 1 : 0);
+            for (let p = 0; p < pickCount; p++) {
+              const g2 = p === 0 ? n1 : n2;
+              const a = g1.id < g2.id ? g1 : g2;
+              const b = g1.id < g2.id ? g2 : g1;
+              const bKey = `b-${a.id}-${b.id}`;
+              if (desiredKeys.has(bKey)) continue;
+              desiredKeys.add(bKey);
+              let entry = this.linkFade.get(bKey);
+              if (!entry) { entry = { kind: 'bridge', fade: 0 }; this.linkFade.set(bKey, entry); }
+              entry.a = a;
+              entry.b = b;
+            }
           }
         }
-
-        // two nearest neighbours per glyph, tracked directly (no per-glyph arrays/sorts:
-        // with every enlarged glyph threaded this loop runs for 100+ glyphs per frame)
-        for (let i = 0; i < glyphs.length; i++) {
-          const g1 = glyphs[i];
-          let n1 = null, d1 = 1e9, n2 = null, d2 = 1e9;
-          for (let j = 0; j < glyphs.length; j++) {
-            if (i === j) continue;
-            const g2 = glyphs[j];
-            const ddx = g2.x - g1.x, ddy = g2.y - g1.y;
-            if (Math.abs(ddx) > 340 || Math.abs(ddy) > 340) continue;
-            const dist = Math.hypot(ddx, ddy);
-            if (dist < 10 || dist > 340) continue;
-            if (dist < d1) { n2 = n1; d2 = d1; n1 = g2; d1 = dist; }
-            else if (dist < d2) { n2 = g2; d2 = dist; }
-          }
-          const picks = n2 && d2 < 170 ? [n1, n2] : (n1 ? [n1] : []);
-          for (const g2 of picks) {
-            const a = g1.id < g2.id ? g1 : g2;
-            const b = g1.id < g2.id ? g2 : g1;
-            const bKey = `b-${a.id}-${b.id}`;
-            if (desiredKeys.has(bKey)) continue;
-            desiredKeys.add(bKey);
-            const entry = this.linkFade.get(bKey) || { kind: 'bridge', fade: 0 };
-            entry.a = a;
-            entry.b = b;
-            entry.fade += (1 - entry.fade) * 0.065;
-            this.linkFade.set(bKey, entry);
-          }
-        }
+        this.desiredKeys = desiredKeys;
+        this.topologyDirty = false;
       }
+
+      const desiredKeys = this.desiredKeys;
+      const vhMargin = this.h + 80;
+      const crossings = [];
+      if (!fgl && !this._buckets) this._buckets = createBucketPool();
+      const buckets = this._buckets;
 
       // roots and bridges first, so the glyph lassos can pass over them
       for (const [key, entry] of this.linkFade.entries()) {
-        if (!desiredKeys.has(key)) {
-          entry.fade += (0 - entry.fade) * 0.075;
+        if (desiredKeys.has(key)) {
+          if (entry.fade < 1) {
+            entry.fade += (1 - entry.fade) * kFadeIn;
+            if (1 - entry.fade < 0.004) entry.fade = 1;
+          }
+        } else {
+          entry.fade += (0 - entry.fade) * kFadeOut;
           if (entry.fade < 0.01) { this.linkFade.delete(key); continue; }
         }
 
         if (entry.kind === 'root' && entry.g) {
           const g = entry.g;
+          if (g.y + g.h < -80 || g.y - g.h > vhMargin) continue;
           const [rx, ry] = wrapR(g);
           const offsetIdx = (g.id % 3) - 1;
           const rootY = Math.max(48, Math.min(this.h - 48, g.y + offsetIdx * 34));
@@ -1250,10 +1584,17 @@ ${NET_LINES}
             [end[0] - rx * 0.35, end[1] + ry * 0.12],
             end
           ];
-          const prog = g.intensity * entry.fade;
-          drawRibbon(ctx, pts, prog, 0.9, 0.75, 0.32, '182, 24, 21', (0.34 + 0.42 * g.intensity) * entry.fade);
+          const prog = Math.min(1, g.intensity * entry.fade);
+          const alpha = (0.34 + 0.42 * g.intensity) * entry.fade;
+          if (fgl) {
+            const rgb = _PALETTES_RGB[0];
+            fgl.pushRibbon(pts, 0, prog, prog, 0.9, 0.75, 0.32, 0.18, rgb[0], rgb[1], rgb[2], alpha, 16);
+          } else {
+            pushBucket(buckets, 0, alpha, pts, 0, prog, prog, 0.9, 0.75, 0.32);
+          }
         } else if (entry.kind === 'bridge' && entry.a && entry.b) {
           const g1 = entry.a, g2 = entry.b;
+          if ((g1.y + g1.h < -80 && g2.y + g2.h < -80) || (g1.y - g1.h > vhMargin && g2.y - g2.h > vhMargin)) continue;
           const [r1x, r1y] = wrapR(g1), [r2x, r2y] = wrapR(g2);
           const p1 = edgeToward(g1, g2.x, g2.y, r1x, r1y);
           const p2 = edgeToward(g2, g1.x, g1.y, r2x, r2y);
@@ -1265,44 +1606,102 @@ ${NET_LINES}
           const amp = Math.min(6.5, 2.2 + dist * 0.022);
           const bow = Math.min(24, dist * 0.13) * ((g1.id + g2.id) % 2 ? 1 : -1) + Math.sin(t * 0.35 + g1.id + g2.id) * 3;
           const M = Math.max(10, half * 4);
-          const ply1 = [], ply2 = [];
+          const ply1 = new Array(M + 1), ply2 = new Array(M + 1);
+          const invM = 1 / M;
           for (let j = 0; j <= M; j++) {
-            const u = j / M;
-            const env = Math.pow(Math.sin(Math.PI * u), 0.55);
-            const bx = p1[0] + dx * u + nx * bow * Math.sin(Math.PI * u);
-            const by = p1[1] + dy * u + ny * bow * Math.sin(Math.PI * u);
+            const u = j * invM;
+            const sinPiU = Math.sin(Math.PI * u);
+            const env = Math.sqrt(sinPiU);
+            const bx = p1[0] + dx * u + nx * bow * sinPiU;
+            const by = p1[1] + dy * u + ny * bow * sinPiU;
             const off = amp * Math.sin(Math.PI * half * u) * env;
-            ply1.push([bx + nx * off, by + ny * off]);
-            ply2.push([bx - nx * off, by - ny * off]);
+            ply1[j] = [bx + nx * off, by + ny * off];
+            ply2[j] = [bx - nx * off, by - ny * off];
           }
-          const prog = Math.min(g1.intensity, g2.intensity) * entry.fade;
+          const prog = Math.min(1, Math.min(g1.intensity, g2.intensity) * entry.fade);
           const alpha = Math.min(0.8, (0.24 + 0.52 * Math.min(g1.intensity, g2.intensity)) * entry.fade);
-          drawRibbon(ctx, ply1, prog, 0.5, 0.95, 0.5, '196, 31, 31', alpha);
-          drawRibbon(ctx, ply2, prog, 0.4, 0.8, 0.4, '138, 16, 16', alpha * 0.9);
-          // alternate which ply is on top at each crossing
-          for (let c = 1; c < half; c++) {
-            const u = c / half;
-            if (u > prog) break;
-            const over = c % 2 ? ply1 : ply2;
-            const rgb = c % 2 ? '196, 31, 31' : '138, 16, 16';
-            drawRibbon(ctx, over, prog, 0.5, 0.95, 0.5, rgb, c % 2 ? alpha : alpha * 0.9,
-              { from: Math.max(0, u - 0.7 / M * 2), to: u + 0.7 / M * 2, halo: 1.3 });
+          if (fgl) {
+            const c1 = _PALETTES_RGB[1], c2 = _PALETTES_RGB[2];
+            fgl.pushRibbon(ply1, 0, prog, prog, 0.5, 0.95, 0.5, 0.18, c1[0], c1[1], c1[2], alpha, 16);
+            fgl.pushRibbon(ply2, 0, prog, prog, 0.4, 0.8, 0.4, 0.18, c2[0], c2[1], c2[2], alpha * 0.9, 16);
+          } else {
+            pushBucket(buckets, 1, alpha, ply1, 0, prog, prog, 0.5, 0.95, 0.5);
+            pushBucket(buckets, 2, alpha * 0.9, ply2, 0, prog, prog, 0.4, 0.8, 0.4);
+          }
+          // collect crossings to batch all destination-out halos into a single GPU pass
+          if (prog >= 0.02 && alpha >= 0.01) {
+            const padU = (0.7 * invM) * 2;
+            for (let c = 1; c < half; c++) {
+              const u = c / half;
+              if (u > prog) break;
+              const from = Math.max(0, u - padU);
+              const to = Math.min(prog, u + padU);
+              if (to - from < 0.004) continue;
+              const odd = (c & 1) === 1;
+              crossings.push({
+                pts: odd ? ply1 : ply2,
+                p: prog,
+                from,
+                to,
+                colorIdx: odd ? 1 : 2,
+                alpha: odd ? alpha : alpha * 0.9
+              });
+            }
           }
         }
       }
 
+      // Pass 1: flush all field filaments, roots & bridge strands
+      if (fgl) fgl.flush(false);
+      else flushBuckets(ctx, buckets, 16);
+
+      // Pass 2: bridge crossing halos (1 destination-out draw) + over-crossings (1 draw)
+      if (crossings.length > 0) {
+        if (fgl) {
+          for (let i = 0; i < crossings.length; i++) {
+            const c = crossings[i];
+            fgl.pushRibbon(c.pts, Math.max(0, c.from + 0.01), Math.min(c.to, c.p) - 0.01, c.p, 0.5, 0.95, 0.5, 1.3, 0, 0, 0, 0.92, 6);
+          }
+          fgl.flush(true);
+          for (let i = 0; i < crossings.length; i++) {
+            const c = crossings[i];
+            const rgb = _PALETTES_RGB[c.colorIdx];
+            fgl.pushRibbon(c.pts, c.from, c.to, c.p, 0.5, 0.95, 0.5, 0.18, rgb[0], rgb[1], rgb[2], c.alpha, 6);
+          }
+          fgl.flush(false);
+        } else {
+          ctx.globalCompositeOperation = 'destination-out';
+          ctx.fillStyle = 'rgba(0,0,0,0.92)';
+          ctx.beginPath();
+          for (let i = 0; i < crossings.length; i++) {
+            const c = crossings[i];
+            appendRibbonPath(ctx, c.pts, Math.max(0, c.from + 0.01), Math.min(c.to, c.p) - 0.01, c.p, 0.5, 0.95, 0.5, 1.3, 6);
+          }
+          ctx.fill();
+          ctx.globalCompositeOperation = 'source-over';
+          for (let i = 0; i < crossings.length; i++) {
+            const c = crossings[i];
+            pushBucket(buckets, c.colorIdx, c.alpha, c.pts, c.from, c.to, c.p, 0.5, 0.95, 0.5);
+          }
+          flushBuckets(ctx, buckets, 6);
+        }
+      }
+
       // binding bands: each enlarged glyph is wrapped once around its waist (twice
-      // when fully grown). The arc behind the letter is drawn faint and thin, the arc
-      // in front strong — the thread reads as going round the letter, not over it.
-      // The free end crosses the incoming end with a halo: a small hitch knot.
-      const band = (g, cy, rx, ry, tilt, p, alpha, rgb, wFront, withTails) => {
+      // when fully grown). Batched into 3 passes (all backs -> 1 destination-out halo
+      // pass -> all fronts).
+      const frontBands = [];
+      const buildBand = (g, cy, rx, ry, tilt, p, alpha, colorIdx, wFront, withTails) => {
+        const cosT = Math.cos(tilt), sinT = Math.sin(tilt);
         const pt = th => {
           const ex = Math.cos(th) * rx, ey = Math.sin(th) * ry;
-          const c = Math.cos(tilt), s = Math.sin(tilt);
-          return [g.x + ex * c - ey * s, cy + ex * s + ey * c];
+          return [g.x + ex * cosT - ey * sinT, cy + ex * sinT + ey * cosT];
         };
         const back = [], front = [];
-        if (withTails) back.push([pt(Math.PI)[0] - rx * 0.32, pt(Math.PI)[1] + ry * 1.6]);
+        if (withTails) {
+          const L0 = pt(Math.PI);
+          back.push([L0[0] - rx * 0.32, L0[1] + ry * 1.6]);
+        }
         for (let k = 0; k <= 8; k++) back.push(pt(Math.PI + Math.PI * (k / 8)));
         for (let k = 0; k <= 8; k++) front.push(pt(Math.PI * (k / 8)));
         if (withTails) {
@@ -1311,28 +1710,71 @@ ${NET_LINES}
           front.push([L[0] - rx * 0.55, L[1] - ry * 0.2 + 4]);
         }
         const pb = Math.min(1, p * 2), pf = Math.max(0, Math.min(1, p * 2 - 1));
-        drawRibbon(ctx, back, pb, 0.2, wFront * 0.45, 0.2, rgb, alpha * 0.34);
-        if (pf > 0) {
-          drawRibbon(ctx, front, pf, wFront * 0.6, wFront, 0.24, rgb, alpha, { halo: 1.2 });
+        if (fgl) {
+          const rgb = _PALETTES_RGB[colorIdx];
+          fgl.pushRibbon(back, 0, pb, pb, 0.2, wFront * 0.45, 0.2, 0.18, rgb[0], rgb[1], rgb[2], alpha * 0.34, 12);
+        } else {
+          pushBucket(buckets, colorIdx, alpha * 0.34, back, 0, pb, pb, 0.2, wFront * 0.45, 0.2);
+        }
+        if (pf >= 0.02 && alpha >= 0.01) {
+          frontBands.push({ pts: front, p: pf, wStart: wFront * 0.6, wMid: wFront, wEnd: 0.24, colorIdx, alpha });
         }
       };
 
       for (let i = 0; i < glyphs.length; i++) {
         const g = glyphs[i];
+        if (g.y + g.h < -80 || g.y - g.h > vhMargin) continue;
         const sx = g.seedX || 0, sy = g.seedY || 0;
         const rx = g.w * 0.5 + 3;
         const ry = Math.max(3, g.h * 0.085 + 2);
         const tilt = sx * 0.32;
         const alpha = Math.min(0.88, 0.3 + 0.58 * g.intensity);
         const p = Math.min(1, g.intensity);
-        band(g, g.y + g.h * (0.10 + sy * 0.06), rx, ry, tilt, p, alpha, '204, 30, 24', 1.2, true);
+        buildBand(g, g.y + g.h * (0.10 + sy * 0.06), rx, ry, tilt, p, alpha, 3, 1.2, true);
         if (g.intensity > 0.6) {
           const p2 = (g.intensity - 0.6) / 0.4;
-          band(g, g.y - g.h * (0.16 - sx * 0.05), rx * 0.92, ry * 0.9, -tilt * 0.7 - 0.12, p2, alpha * 0.85, '138, 16, 16', 0.9, false);
+          buildBand(g, g.y - g.h * (0.16 - sx * 0.05), rx * 0.92, ry * 0.9, -tilt * 0.7 - 0.12, p2, alpha * 0.85, 2, 0.9, false);
         }
       }
 
-      ctx.restore();
+      // Pass 3: all band backs
+      if (fgl) fgl.flush(false);
+      else flushBuckets(ctx, buckets, 12);
+
+      // Pass 4: all band front halos (1 destination-out draw) + all band fronts (1 draw)
+      if (frontBands.length > 0) {
+        if (fgl) {
+          for (let i = 0; i < frontBands.length; i++) {
+            const b = frontBands[i];
+            fgl.pushRibbon(b.pts, 0.01, b.p - 0.01, b.p, b.wStart, b.wMid, b.wEnd, 1.2, 0, 0, 0, 0.92, 12);
+          }
+          fgl.flush(true);
+          for (let i = 0; i < frontBands.length; i++) {
+            const b = frontBands[i];
+            const rgb = _PALETTES_RGB[b.colorIdx];
+            fgl.pushRibbon(b.pts, 0, b.p, b.p, b.wStart, b.wMid, b.wEnd, 0.18, rgb[0], rgb[1], rgb[2], b.alpha, 12);
+          }
+          fgl.flush(false);
+        } else {
+          ctx.globalCompositeOperation = 'destination-out';
+          ctx.fillStyle = 'rgba(0,0,0,0.92)';
+          ctx.beginPath();
+          for (let i = 0; i < frontBands.length; i++) {
+            const b = frontBands[i];
+            appendRibbonPath(ctx, b.pts, 0.01, b.p - 0.01, b.p, b.wStart, b.wMid, b.wEnd, 1.2, 12);
+          }
+          ctx.fill();
+          ctx.globalCompositeOperation = 'source-over';
+          for (let i = 0; i < frontBands.length; i++) {
+            const b = frontBands[i];
+            pushBucket(buckets, b.colorIdx, b.alpha, b.pts, 0, b.p, b.p, b.wStart, b.wMid, b.wEnd);
+          }
+          flushBuckets(ctx, buckets, 12);
+        }
+      }
+
+      if (fgl) fgl.commit();
+      else ctx.restore();
     }
 
     // v6: everything that belongs to the page (pins, collage anchor, enlarged glyphs,
@@ -1354,19 +1796,28 @@ ${NET_LINES}
       }
     }
 
-    // compact fingerprint of everything (besides the slow clock) that feeds a frame;
-    // rounded so that converged easing stops registering as change
+    // zero-allocation numeric fingerprint of everything (besides the slow clock) that
+    // feeds a frame; rounded so that converged easing stops registering as change
     stateSignature() {
-      const q = v => Math.round(v * 2000);
-      let h = q(this.scroll) + ',' + q(this.pointer.x) + ',' + q(this.pointer.y) + ',' + this.pointer.active +
-        ',' + q(this.focus.x) + ',' + q(this.focus.y) + ',' + this.focus.active + ',' + (this.renderScale || 1);
+      let h = 2166136261 | 0;
+      const mix = v => { h = Math.imul(h ^ (Math.round(v * 2000) | 0), 16777619); };
+      mix(this.scroll);
+      mix(this.pointer.x);
+      mix(this.pointer.y);
+      h = Math.imul(h ^ this.pointer.active, 16777619);
+      mix(this.focus.x);
+      mix(this.focus.y);
+      h = Math.imul(h ^ this.focus.active, 16777619);
+      mix(this.renderScale || 1);
       for (let i = 0; i < this.slots.length; i++) {
         const sl = this.slots[i];
-        h += '|' + q(sl.nx) + ',' + q(sl.ny) + ',' + q(sl.rad) + ',' + q(sl.weight);
+        mix(sl.nx); mix(sl.ny); mix(sl.rad); mix(sl.weight);
       }
-      for (const e of this.linkFade.values()) h += '|' + q(e.fade);
-      for (const a of this.fieldAnchors) h += '|' + (a.active ? 1 : 0);
-      return h;
+      for (const e of this.linkFade.values()) mix(e.fade);
+      for (let i = 0; i < this.fieldAnchors.length; i++) {
+        h = Math.imul(h ^ (this.fieldAnchors[i].active ? 1 : 0), 16777619);
+      }
+      return h >>> 0;
     }
 
     renderFrame(now) {
@@ -1400,11 +1851,19 @@ ${NET_LINES}
         const dny = (2 * dyPx) / Math.max(1, this.h);
         for (let k = 2; k <= 10; k++) this.slots[k].ny += dny;
       }
-      this.scroll += (this.scrollTarget - this.scroll) * 0.12;
-      this.pointer.x += (this.pointer.targetX - this.pointer.x) * 0.08;
-      this.pointer.y += (this.pointer.targetY - this.pointer.y) * 0.08;
-      this.focus.x += (this.focus.targetX - this.focus.x) * 0.08;
-      this.focus.y += (this.focus.targetY - this.focus.y) * 0.08;
+      // Frame-rate independent easing (matches 60fps constants 0.12 / 0.08 across 60Hz-144Hz)
+      const kScroll = 1 - Math.exp(-dtS * 7.67);
+      const kInput = 1 - Math.exp(-dtS * 5.00);
+      this.scroll += (this.scrollTarget - this.scroll) * kScroll;
+      if (Math.abs(this.scrollTarget - this.scroll) < 0.0002) this.scroll = this.scrollTarget;
+      this.pointer.x += (this.pointer.targetX - this.pointer.x) * kInput;
+      if (Math.abs(this.pointer.targetX - this.pointer.x) < 0.0002) this.pointer.x = this.pointer.targetX;
+      this.pointer.y += (this.pointer.targetY - this.pointer.y) * kInput;
+      if (Math.abs(this.pointer.targetY - this.pointer.y) < 0.0002) this.pointer.y = this.pointer.targetY;
+      this.focus.x += (this.focus.targetX - this.focus.x) * kInput;
+      if (Math.abs(this.focus.targetX - this.focus.x) < 0.0002) this.focus.x = this.focus.targetX;
+      this.focus.y += (this.focus.targetY - this.focus.y) * kInput;
+      if (Math.abs(this.focus.targetY - this.focus.y) < 0.0002) this.focus.y = this.focus.targetY;
 
       const cam = this.buildNodesAndCamera();
 
